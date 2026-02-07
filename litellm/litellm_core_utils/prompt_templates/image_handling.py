@@ -3,6 +3,9 @@ Helper functions to handle images passed in messages
 """
 
 import base64
+import ipaddress
+import socket
+from urllib.parse import urlparse
 
 from httpx import Response
 
@@ -14,6 +17,59 @@ from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
 MAX_IMGS_IN_MEMORY = 10
 
 in_memory_cache = InMemoryCache(max_size_in_memory=MAX_IMGS_IN_MEMORY)
+
+_BLOCKED_NETWORKS = [
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::ffff:0:0/96"),
+]
+
+
+def _validate_url(url: str) -> None:
+    """Validate URL to prevent SSRF attacks.
+
+    Ensures the URL uses HTTPS and does not resolve to a private/internal IP.
+    """
+    parsed = urlparse(url)
+
+    if parsed.scheme not in ("https",):
+        raise litellm.ImageFetchError(
+            f"Error: Only HTTPS URLs are allowed for fetching resources. url={url}"
+        )
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise litellm.ImageFetchError(
+            f"Error: Unable to parse hostname from URL. url={url}"
+        )
+
+    try:
+        addr_infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise litellm.ImageFetchError(f"Error: Unable to resolve hostname. url={url}")
+
+    for family, _, _, _, sockaddr in addr_infos:
+        ip_str = sockaddr[0]
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            raise litellm.ImageFetchError(
+                f"Error: Invalid IP address resolved from URL. url={url}"
+            )
+        if any(addr in network for network in _BLOCKED_NETWORKS):
+            raise litellm.ImageFetchError(
+                f"Error: URL resolves to a blocked address. url={url}"
+            )
 
 
 def _process_image_response(response: Response, url: str) -> str:
@@ -35,7 +91,7 @@ def _process_image_response(response: Response, url: str) -> str:
     max_bytes = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
     image_bytes = bytearray()
     bytes_downloaded = 0
-    
+
     for chunk in response.iter_bytes(chunk_size=8192):
         bytes_downloaded += len(chunk)
         if bytes_downloaded > max_bytes:
@@ -44,7 +100,7 @@ def _process_image_response(response: Response, url: str) -> str:
                 f"Error: Image size ({size_mb:.2f}MB) exceeds maximum allowed size ({MAX_IMAGE_URL_DOWNLOAD_SIZE_MB}MB). url={url}"
             )
         image_bytes.extend(chunk)
-    
+
     base64_image = base64.b64encode(image_bytes).decode("utf-8")
 
     image_type = response.headers.get("Content-Type")
@@ -77,6 +133,8 @@ async def async_convert_url_to_base64(url: str) -> str:
             f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
         )
 
+    _validate_url(url)
+
     cached_result = in_memory_cache.get_cache(url)
     if cached_result:
         return cached_result
@@ -101,6 +159,8 @@ def convert_url_to_base64(url: str) -> str:
         raise litellm.ImageFetchError(
             f"Error: Image URL download is disabled (MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0). url={url}"
         )
+
+    _validate_url(url)
 
     cached_result = in_memory_cache.get_cache(url)
     if cached_result:
