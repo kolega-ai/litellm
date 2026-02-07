@@ -1,3 +1,4 @@
+import socket
 from unittest.mock import patch
 
 import pytest
@@ -6,6 +7,7 @@ from httpx import Request, Response
 import litellm
 from litellm import constants
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    _validate_url,
     convert_url_to_base64,
 )
 
@@ -15,8 +17,13 @@ class DummyClient:
         return Response(status_code=404, request=Request("GET", url))
 
 
+def _fake_getaddrinfo_resolve(host, port, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+
 def test_invalid_image_url_raises_bad_request(monkeypatch):
     monkeypatch.setattr(litellm, "module_level_client", DummyClient())
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo_resolve)
     with pytest.raises(litellm.ImageFetchError) as excinfo:
         convert_url_to_base64("https://invalid.example/image.png")
     assert "Unable to fetch image" in str(excinfo.value)
@@ -24,6 +31,7 @@ def test_invalid_image_url_raises_bad_request(monkeypatch):
 
 def test_completion_with_invalid_image_url(monkeypatch):
     monkeypatch.setattr(litellm, "module_level_client", DummyClient())
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo_resolve)
     messages = [
         {
             "role": "user",
@@ -37,9 +45,7 @@ def test_completion_with_invalid_image_url(monkeypatch):
         }
     ]
     with pytest.raises(litellm.ImageFetchError) as excinfo:
-        litellm.completion(
-            model="gemini/gemini-pro", messages=messages, api_key="test"
-        )
+        litellm.completion(model="gemini/gemini-pro", messages=messages, api_key="test")
     assert excinfo.value.status_code == 400
     assert "Unable to fetch image" in str(excinfo.value)
 
@@ -81,7 +87,7 @@ class StreamingLargeImageClient:
         headers = {"Content-Type": "image/jpeg"}
         if self.include_content_length:
             headers["Content-Length"] = str(size_bytes)
-        
+
         # Create a generator that yields chunks without creating the whole file in memory
         def generate_chunks(total_size, chunk_size=8192):
             bytes_sent = 0
@@ -89,7 +95,7 @@ class StreamingLargeImageClient:
                 chunk = b"x" * min(chunk_size, total_size - bytes_sent)
                 bytes_sent += len(chunk)
                 yield chunk
-        
+
         # Create response with streaming content
         response = Response(
             status_code=200,
@@ -97,7 +103,9 @@ class StreamingLargeImageClient:
             request=Request("GET", url),
         )
         # Mock the iter_bytes method to return our generator
-        response.iter_bytes = lambda chunk_size=8192: generate_chunks(size_bytes, chunk_size)
+        response.iter_bytes = lambda chunk_size=8192: generate_chunks(
+            size_bytes, chunk_size
+        )
         return response
 
 
@@ -121,7 +129,9 @@ def test_image_exceeds_size_limit_without_content_length(monkeypatch):
     This uses the old non-streaming mock for backward compatibility.
     """
     monkeypatch.setattr(
-        litellm, "module_level_client", LargeImageClient(size_mb=100, include_content_length=False)
+        litellm,
+        "module_level_client",
+        LargeImageClient(size_mb=100, include_content_length=False),
     )
 
     with pytest.raises(litellm.ImageFetchError) as excinfo:
@@ -134,7 +144,7 @@ def test_streaming_download_protects_against_huge_files(monkeypatch):
     """
     Test that streaming download aborts early when file exceeds size limit,
     preventing memory exhaustion from huge files (e.g., petabyte-sized files).
-    
+
     This test verifies that the streaming implementation doesn't download the entire
     file into memory before checking size. Instead, it should abort as soon as the
     limit is exceeded during streaming.
@@ -148,7 +158,7 @@ def test_streaming_download_protects_against_huge_files(monkeypatch):
 
     # Verify the error message shows it was caught during streaming
     assert "exceeds maximum allowed size" in str(excinfo.value)
-    
+
     # The error should be raised after downloading just slightly more than the limit
     # not after downloading the full 1GB
 
@@ -187,13 +197,15 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
     """
     Test that streaming download can handle extremely large file URLs (e.g., petabyte-sized)
     without attempting to download the entire file or causing memory exhaustion.
-    
+
     This simulates what happens if a malicious actor or misconfiguration provides
     a URL to an extremely large file.
     """
     # Simulate a 1 petabyte file (1,000,000 GB)
     # Without streaming protection, this would cause OOM or hang indefinitely
-    client = StreamingLargeImageClient(size_mb=1_000_000_000, include_content_length=False)
+    client = StreamingLargeImageClient(
+        size_mb=1_000_000_000, include_content_length=False
+    )
     monkeypatch.setattr(litellm, "module_level_client", client)
 
     with pytest.raises(litellm.ImageFetchError) as excinfo:
@@ -214,6 +226,100 @@ def test_image_size_limit_disabled(monkeypatch):
 
     with pytest.raises(litellm.ImageFetchError) as excinfo:
         convert_url_to_base64("https://example.com/image.jpg")
-    
+
     assert "Image URL download is disabled" in str(excinfo.value)
     assert "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0" in str(excinfo.value)
+
+
+def _fake_getaddrinfo_public(host, port, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+
+def _fake_getaddrinfo_for(ip):
+    def _resolver(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    return _resolver
+
+
+class TestValidateUrlSSRF:
+    """Tests for _validate_url SSRF protection."""
+
+    def test_rejects_http_scheme(self):
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("http://example.com/image.png")
+        assert "Only HTTPS URLs are allowed" in str(excinfo.value)
+
+    def test_rejects_ftp_scheme(self):
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("ftp://example.com/file.pdf")
+        assert "Only HTTPS URLs are allowed" in str(excinfo.value)
+
+    def test_rejects_file_scheme(self):
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("file:///etc/passwd")
+        assert "Only HTTPS URLs are allowed" in str(excinfo.value)
+
+    def test_rejects_no_scheme(self):
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("example.com/image.png")
+        assert "Only HTTPS URLs are allowed" in str(excinfo.value)
+
+    def test_allows_https_with_public_ip(self, monkeypatch):
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo_public)
+        _validate_url("https://example.com/image.png")
+
+    @pytest.mark.parametrize(
+        "blocked_ip",
+        [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+        ],
+    )
+    def test_rejects_private_ips(self, monkeypatch, blocked_ip):
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo_for(blocked_ip))
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("https://malicious.example.com/image.png")
+        assert "blocked address" in str(excinfo.value)
+
+    def test_rejects_metadata_endpoint(self, monkeypatch):
+        monkeypatch.setattr(
+            socket, "getaddrinfo", _fake_getaddrinfo_for("169.254.169.254")
+        )
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("https://evil.example.com/image.png")
+        assert "blocked address" in str(excinfo.value)
+
+    def test_rejects_empty_hostname(self):
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("https:///no-host")
+        assert "Unable to parse hostname" in str(excinfo.value)
+
+    def test_rejects_unresolvable_hostname(self, monkeypatch):
+        def _fail_resolve(host, port, *args, **kwargs):
+            raise socket.gaierror("Name resolution failed")
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fail_resolve)
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            _validate_url("https://nonexistent.invalid/image.png")
+        assert "Unable to resolve hostname" in str(excinfo.value)
+
+    def test_convert_url_to_base64_blocks_http(self, monkeypatch):
+        monkeypatch.setattr(litellm, "module_level_client", SmallImageClient())
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            convert_url_to_base64("http://example.com/image.jpg")
+        assert "Only HTTPS URLs are allowed" in str(excinfo.value)
+
+    def test_convert_url_to_base64_blocks_internal_ip(self, monkeypatch):
+        monkeypatch.setattr(litellm, "module_level_client", SmallImageClient())
+        monkeypatch.setattr(
+            socket, "getaddrinfo", _fake_getaddrinfo_for("169.254.169.254")
+        )
+        with pytest.raises(litellm.ImageFetchError) as excinfo:
+            convert_url_to_base64("https://evil.example.com/image.jpg")
+        assert "blocked address" in str(excinfo.value)
